@@ -151,18 +151,25 @@ describe("TodoTool operations", () => {
 	});
 
 	it.each([
-		["flat items", { op: "init", items: [{ phase: "Investigate", items: ["find usage"] }, "write issue"] }],
-		[
-			"nested list items",
-			{ op: "init", list: [{ phase: "Investigate", items: [{ task: "find usage" }, "write issue"] }] },
-		],
-	])("rejects non-string init task entries in %s", async (_label, args) => {
+		["a phase object as a task", { op: "init", items: [{ phase: "Investigate", items: ["find usage"] }, "write issue"] }],
+		["an empty object entry", { op: "init", items: [{}] }],
+	])("rejects init task entries that carry no task text: %s", async (_label, args) => {
 		const { session, tool } = setup();
 		const params = validateToolArguments(tool, { type: "toolCall", id: "call-1", name: "todo", arguments: args });
 		const result = await tool.execute("call-1", tool.parameters.assert(params));
 		expect(result.isError).toBe(true);
-		expect(text(result)).toContain("must be plain strings");
+		expect(text(result)).toContain("pass the task text as a plain string");
 		expect(session.getTodoPhases?.()).toEqual([]);
+	});
+
+	it("accepts object task entries with a known key and addresses them by unwrapped text", async () => {
+		const { session, run } = setup();
+		const initResult = await run({ op: "init", list: [{ phase: "Investigate", items: [{ task: "find usage" }, "write issue"] }] });
+		expect(initResult.isError).toBeUndefined();
+		expect(session.getTodoPhases?.()[0]?.tasks[0]?.content).toContain('"task":"find usage"');
+		const done = await run({ op: "done", task: "find usage" });
+		expect(done.isError).toBeUndefined();
+		expect(statuses(done)).toEqual(["completed", "in_progress"]);
 	});
 
 	it("starts a task out of order, demoting the current one across phases", async () => {
@@ -568,5 +575,50 @@ describe("todo card sanitization", () => {
 		const rendered = render();
 		for (const bytes of forbidden) expect(rendered).not.toContain(bytes);
 		for (const fragment of readable) expect(Bun.stripANSI(rendered)).toContain(fragment);
+	});
+});
+
+describe("TodoTool wrapped item shapes (fork patch)", () => {
+	it("addresses a stored wrapped item by its unwrapped text without rewriting it", async () => {
+		const wrapped = '{"task":"fix login"}';
+		const ctx = setup([{ name: "A", tasks: [{ content: wrapped, status: "pending" }] }]);
+		const done = await ctx.run({ op: "done", task: "fix login" });
+		expect(done.isError).toBeUndefined();
+		expect(statuses(done)).toEqual(["completed"]);
+		expect(ctx.session.getTodoPhases?.()[0]?.tasks[0]?.content).toBe(wrapped);
+	});
+
+	it("refuses an ambiguous unwrapped text and names the literal form", async () => {
+		const ctx = setup([
+			{
+				name: "A",
+				tasks: [
+					{ content: '{"task":"x"}', status: "pending" },
+					{ content: '{"description":"x"}', status: "pending" },
+				],
+			},
+		]);
+		const done = await ctx.run({ op: "done", task: "x" });
+		expect(done.isError).toBe(true);
+		expect(text(done)).toContain("matches multiple items");
+		expect(done.details?.phases.flatMap(phase => phase.tasks.map(task => task.status))).toEqual([
+			"pending",
+			"pending",
+		]);
+	});
+
+	it("stores a JSON-object item verbatim and addresses it by plain text end to end", async () => {
+		const session = setup();
+		const params = validateToolArguments(session.tool, {
+			type: "toolCall",
+			id: "call-1",
+			name: "todo",
+			arguments: { op: "init", items: [{ task: "find usage" }, "write issue"] },
+		});
+		await session.tool.execute("call-1", session.tool.parameters.assert(params));
+		const stored = session.session.getTodoPhases?.().flatMap(phase => phase.tasks.map(task => task.content));
+		expect(stored?.[0]).toContain('"task":"find usage"');
+		const done = await session.run({ op: "done", task: "find usage" });
+		expect(done.isError).toBeUndefined();
 	});
 });

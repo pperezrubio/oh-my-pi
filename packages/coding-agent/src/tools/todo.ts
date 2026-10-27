@@ -6,6 +6,7 @@ import {
 	type TodoCompletionTransition,
 	type TodoToolDetails,
 	todoTaskTargets,
+	unwrappedTaskText,
 } from "./details/todo";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
@@ -18,6 +19,64 @@ import type { ToolSession } from "../sdk";
 import type { SessionEntry } from "../session/session-entries";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
+
+/**
+ * Resolve a raw item input to the string that gets stored, keeping content
+ * verbatim. A wrapped object item (known key) is stored as its JSON string —
+ * the same form the lenient validation entry produces — so both the literal
+ * form and the unwrapped text stay addressable (matching accepts either;
+ * display shows the unwrapped text). A JSON object without a known key and
+ * a JSON array are rejected: silently stringifying them would store opaque
+ * JSON with no addressable text.
+ */
+function storedItemContent(input: unknown, errors: string[], label: string): string | undefined {
+	let raw: string;
+	if (typeof input === "string") {
+		raw = input;
+	} else if (isRecord(input)) {
+		raw = JSON.stringify(input);
+	} else {
+		errors.push(`${label} must be the task text as a plain string`);
+		return undefined;
+	}
+	if (!raw.startsWith("{") && !raw.startsWith("[")) return raw;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (Array.isArray(parsed)) {
+			// The argument repair layer stringifies container entries, so a
+			// JSON array here is a shape mistake, not task text.
+			errors.push(`${label} must be the task text as a plain string`);
+			return undefined;
+		}
+		if (isRecord(parsed)) {
+			const known = ["task", "content", "description", "text"].some(key => typeof parsed[key] === "string");
+			if (!known) {
+				errors.push(
+					`${label} is a JSON object with no task/content/description/text field — pass the task text as a plain string`,
+				);
+				return undefined;
+			}
+		}
+	} catch {
+		// Not JSON — a literal task text that merely starts with "{".
+	}
+	return raw;
+}
+
+/**
+ * Convert an item input to the string shape the schema validates. Object
+ * items become their JSON strings (what the lenient validation entry hands
+ * over anyway); semantic acceptance is decided later by
+ * {@link storedItemContent}, which rejects JSON objects without a known
+ * key instead of silently stringifying them. Every other value (`null`, `[]`,
+ * numbers, booleans) is handed through untouched so `todoSchema` rejects the
+ * call, instead of persisting `"null"`/`"[]"` as if it were task text.
+ */
+function normalizeItemInput(input: unknown): unknown {
+	if (typeof input === "string") return input;
+	if (isRecord(input)) return JSON.stringify(input);
+	return input;
+}
 
 /** Whether an unknown value is a persisted todo phase. */
 export function isTodoPhase(value: unknown): value is TodoPhase {
@@ -80,12 +139,29 @@ type TodoOpEntryValue = TodoParams;
 // State helpers
 // =============================================================================
 
-function findTaskByContent(phases: TodoPhase[], content: string): { task: TodoItem; phase: TodoPhase } | undefined {
+type TaskHit = { task: TodoItem; phase: TodoPhase; via: "exact" | "unwrapped" };
+
+/**
+ * Resolve a task by content, verbatim first. Stored content is never
+ * rewritten, so the exact literal always matches. Wrapped forms
+ * (JSON-stringified object items the lenient validation entry produces)
+ * additionally match by their unwrapped text — but only when exactly one
+ * candidate matches, so distinct tasks never merge.
+ */
+function findTaskByContent(phases: TodoPhase[], content: string): TaskHit | "ambiguous" | undefined {
+	let candidate: TaskHit | undefined;
+	let matches = 0;
 	for (const phase of phases) {
-		const task = phase.tasks.find(t => t.content === content);
-		if (task) return { task, phase };
+		for (const task of phase.tasks) {
+			if (task.content === content) return { task, phase, via: "exact" };
+			if (unwrappedTaskText(task.content) === content) {
+				matches++;
+				candidate ??= { task, phase, via: "unwrapped" };
+			}
+		}
 	}
-	return undefined;
+	if (matches > 1) return "ambiguous";
+	return candidate;
 }
 
 function findPhaseByName(phases: TodoPhase[], name: string): TodoPhase | undefined {
@@ -317,6 +393,12 @@ function resolveTasksOrError(
 	const missing: string[] = [];
 	for (const content of contents) {
 		const hit = findTaskByContent(phases, content);
+		if (hit === "ambiguous") {
+			errors.push(
+				`Task "${content}" matches multiple items — a literal form and its unwrapped text are both stored; pass the exact stored text`,
+			);
+			continue;
+		}
 		if (hit) {
 			hits.push(hit);
 		} else {
@@ -355,37 +437,6 @@ function getTaskTargets(phases: TodoPhase[], entry: TodoOpEntryValue, errors: st
 	return [];
 }
 
-/**
- * Whether a task entry is a JSON object/array rather than task text. The
- * argument repair layer stringifies non-string entries of a string array (a
- * phase object passed in `items`), so by the time they reach the tool they are
- * JSON text; storing that as a task label makes the task unaddressable.
- */
-function isEncodedContainer(content: string): boolean {
-	const trimmed = content.trim();
-	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return false;
-	try {
-		const parsed: unknown = JSON.parse(trimmed);
-		return typeof parsed === "object" && parsed !== null;
-	} catch {
-		return false;
-	}
-}
-
-/** Reject task entries that are not plain text; returns whether any were found. */
-function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean {
-	let rejected = false;
-	for (const content of items) {
-		if (!isEncodedContainer(content)) continue;
-		const preview = content.length > 80 ? `${content.slice(0, 80)}…` : content;
-		errors.push(
-			`Task entries must be plain strings, got ${preview}; group tasks into phases with list: [{phase, items: [...]}]`,
-		);
-		rejected = true;
-	}
-	return rejected;
-}
-
 const INIT_SHAPE_HINT =
 	'init wants list: [{"phase": "Name", "items": ["task", ...]}] or flat items: ["task", ...] (JSON arrays, not strings)';
 
@@ -408,25 +459,30 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	}
 	// An empty phase name cannot be explicitly targeted, so it gets the default.
 	// Duplicate phase names / task contents would be permanently unaddressable
-	// too (every targeting op resolves the first match), so reject them up front.
+	// too (every targeting op resolves a unique match), so reject them up
+	// front. Storage stays verbatim; duplicates are detected in
+	// unwrapped space so a wrapped form and its plain text can never coexist as
+	// distinct tasks.
 	const phases: TodoPhase[] = [];
 	const seenPhases = new Set<string>();
 	const seenTasks = new Set<string>();
 	for (const listEntry of list) {
-		if (rejectNonTextTasks(listEntry.items, errors)) continue;
 		const name = listEntry.phase || DEFAULT_INIT_PHASE;
 		if (seenPhases.has(name)) {
 			errors.push(`Duplicate phase "${name}" in init list`);
 		}
 		seenPhases.add(name);
 		const tasks: TodoItem[] = [];
-		for (const content of listEntry.items) {
-			if (seenTasks.has(content)) {
-				errors.push(`Duplicate task "${content}" in init list`);
+		listEntry.items.forEach((raw, index) => {
+			const stored = storedItemContent(raw, errors, `items[${index}]`);
+			if (stored === undefined) return;
+			const text = unwrappedTaskText(stored);
+			if (seenTasks.has(text)) {
+				errors.push(`Duplicate task "${text}" in init list`);
 			}
-			seenTasks.add(content);
-			tasks.push({ content, status: "pending" });
-		}
+			seenTasks.add(text);
+			tasks.push({ content: stored, status: "pending" });
+		});
 		phases.push({ name, tasks });
 	}
 	return phases;
@@ -441,20 +497,22 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		errors.push("Missing items for append operation");
 		return phases;
 	}
-	if (rejectNonTextTasks(entry.items, errors)) return phases;
-
 	// Validate the whole batch before mutating so a failing op reports every
-	// duplicate and leaves nothing half-applied.
+	// duplicate and leaves nothing half-applied. Storage stays verbatim;
+	// duplicates are detected in unwrapped space.
 	const seen = new Set<string>();
-	let hasDuplicate = false;
-	for (const content of entry.items) {
-		if (seen.has(content) || findTaskByContent(phases, content)) {
-			errors.push(`Task "${content}" already exists`);
-			hasDuplicate = true;
+	const storedItems: string[] = [];
+	entry.items.forEach((raw, index) => {
+		const stored = storedItemContent(raw, errors, `items[${index}]`);
+		if (stored === undefined) return;
+		const text = unwrappedTaskText(stored);
+		if (seen.has(text) || findTaskByContent(phases, text) !== undefined) {
+			errors.push(`Task "${text}" already exists`);
 		}
-		seen.add(content);
-	}
-	if (hasDuplicate) return phases;
+		seen.add(text);
+		storedItems.push(stored);
+	});
+	if (errors.length > 0) return phases;
 
 	const active = entry.phase === undefined ? nextActionableTask(phases) : undefined;
 	const name =
@@ -467,7 +525,7 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		phases.push(phase);
 	}
 
-	for (const content of entry.items) {
+	for (const content of storedItems) {
 		phase.tasks.push({ content, status: "pending" });
 	}
 	return phases;
@@ -552,6 +610,41 @@ function inferTodoOp(args: Record<string, unknown>, hasExistingPhases: boolean):
 	return undefined;
 }
 
+/** A `list` entry decoded from the JSON string the live validation entry may hand over. */
+function parseListEntry(entry: unknown): unknown {
+	if (typeof entry !== "string" || !entry.startsWith("{")) return entry;
+	try {
+		const parsed = JSON.parse(entry);
+		return isRecord(parsed) && (Array.isArray(parsed.items) || Array.isArray(parsed.tasks)) ? parsed : entry;
+	} catch {
+		return entry;
+	}
+}
+
+/**
+ * Normalize `list` entries to `{phase, items: string[]}`. Models also send
+ * `{phase, tasks: [...]}`, or a flat list of tasks with no phases at all
+ * (`list: [{task: "a"}, {task: "b"}]`); a flat list becomes one default phase.
+ * A list mixing phases and bare tasks is left for the schema to reject.
+ */
+function normalizeListEntries(list: unknown[]): unknown[] {
+	const entries = list.map(raw => {
+		let entry = parseListEntry(raw);
+		if (isRecord(entry) && !Array.isArray(entry.items) && Array.isArray(entry.tasks)) {
+			const { tasks, ...rest } = entry;
+			entry = { ...rest, items: tasks };
+		}
+		return isRecord(entry) && Array.isArray(entry.items)
+			? { ...entry, items: entry.items.map(normalizeItemInput) }
+			: entry;
+	});
+	const isPhaseEntry = (entry: unknown): boolean => isRecord(entry) && Array.isArray(entry.items);
+	if (entries.length > 0 && !entries.some(isPhaseEntry)) {
+		return [{ phase: DEFAULT_INIT_PHASE, items: entries.map(normalizeItemInput) }];
+	}
+	return entries;
+}
+
 /**
  * Validate execute-time arguments, repairing an omitted `op`. The tool sets
  * `lenientArgValidation`, so the agent loop hands `execute()` the raw
@@ -569,6 +662,17 @@ function resolveTodoParams(raw: unknown, hasExistingPhases: boolean): TodoOpEntr
 			const names = unknown.map(key => `"${key}"`).join(", ");
 			return `Invalid todo arguments: unknown field ${names}; ${raw.op === "init" ? INIT_SHAPE_HINT : 'append wants items: ["task", ...] and optional phase'}`;
 		}
+	}
+	// Normalize object items to strings before schema validation. Models
+	// routinely pass `{task: "text"}` or `{description: "text"}` objects
+	// instead of bare strings; without this repair the schema rejects the
+	// whole call and the model sees "Invalid todo arguments" instead of
+	// a working todo list (issue #16279).
+	if (isRecord(raw) && Array.isArray(raw.items)) {
+		raw = { ...raw, items: raw.items.map(normalizeItemInput) };
+	}
+	if (isRecord(raw) && Array.isArray(raw.list)) {
+		raw = { ...raw, list: normalizeListEntries(raw.list) };
 	}
 	const direct = todoSchema(raw);
 	if (!(direct instanceof type.errors)) return direct;
@@ -746,7 +850,7 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 	} else {
 		lines.push(`Remaining items (${remainingTasks.length}):`);
 		for (const task of remainingTasks) {
-			lines.push(`  - ${task.content} [${task.status}] (${task.phase})`);
+			lines.push(`  - ${unwrappedTaskText(task.content)} [${task.status}] (${task.phase})`);
 		}
 	}
 	// Closed = completed + abandoned, mirroring the per-phase `done` count.
@@ -772,7 +876,7 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 		for (const task of phase.tasks) {
 			const checkbox = task.status === "completed" ? "[X]" : "[ ]";
 			const tag = task.status === "in_progress" ? " (in progress)" : task.status === "abandoned" ? " (dropped)" : "";
-			lines.push(`    - ${checkbox} ${task.content}${tag}`);
+			lines.push(`    - ${checkbox} ${unwrappedTaskText(task.content)}${tag}`);
 		}
 	}
 	return lines.join("\n");
