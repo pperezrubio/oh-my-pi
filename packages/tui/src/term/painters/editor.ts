@@ -21,6 +21,7 @@ import type { UiNode } from "../../node";
 import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
 import { sgrPair } from "../../text/ansi";
+import { composerTextColor } from "../../theme/theme";
 import { hyperlink } from "../../text/osc";
 import { TAB_WIDTH, truncate, visibleWidth, widthEpoch } from "../../text/width";
 import { widgetState } from "../widgets";
@@ -548,7 +549,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 
 	const rows = layoutField(node, text, wrapWidth);
 	const caretRow = rowOf(rows, caret);
-	const base = sgrPair(inner => theme.fgResolved("text", inner));
+	const base = sgrPair(inner => composerTextColor(theme, inner));
 	const styles = rangeStyles(
 		theme,
 		props,
