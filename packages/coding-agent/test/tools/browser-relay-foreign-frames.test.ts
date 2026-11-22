@@ -5,7 +5,8 @@ import {
 	RENDERER_PRIORITY_ARGS,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { type HiddenFrame, isHiddenFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
-import puppeteer from "puppeteer-core";
+import type { Browser } from "puppeteer-core";
+import { launchChrome } from "./chrome-launch";
 import { onForeignFramesHidden, pastForeignFrames } from "../../../browser-relay/extension/foreign-frames";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
@@ -80,7 +81,7 @@ function refused(times: number, onRetry: () => void = () => {}): () => Promise<s
 }
 
 async function launchBrowser() {
-	return puppeteer.launch({
+	return launchChrome({
 		executablePath: await ensureChromiumExecutable(),
 		headless: true,
 		args: ["--no-first-run", ...RENDERER_PRIORITY_ARGS],

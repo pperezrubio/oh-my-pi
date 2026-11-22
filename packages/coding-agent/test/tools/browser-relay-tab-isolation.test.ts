@@ -31,6 +31,7 @@ import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
 import puppeteer, { type Browser, type Page, type Protocol } from "puppeteer-core";
+import { launchChrome } from "./chrome-launch";
 import { type FixtureRelayExtension, prepareRelayExtension } from "./browser-relay-fixture";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -208,7 +209,7 @@ async function launchRelayFixture(
 			path.join(userDataDir, "Default", "Preferences"),
 			JSON.stringify({ download: { default_directory: downloads, prompt_for_download: false } }),
 		);
-		const browser = await puppeteer.launch({
+		const browser = await launchChrome({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
 			pipe: true,

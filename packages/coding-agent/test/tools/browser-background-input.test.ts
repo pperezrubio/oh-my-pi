@@ -15,7 +15,8 @@ import {
 	runInTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import puppeteer, { type Browser, type Page, type WebWorker } from "puppeteer-core";
+import { type Browser, type Page, type WebWorker } from "puppeteer-core";
+import { launchChrome } from "./chrome-launch";
 import { type FixtureRelayExtension, prepareRelayExtension } from "./browser-relay-fixture";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -132,7 +133,7 @@ async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise
 		install = await prepareRelayExtension(root, server.port);
 		const userDataDir = path.join(root, "profile");
 		await install.configureProfile(userDataDir);
-		browser = await puppeteer.launch({
+		browser = await launchChrome({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
 			pipe: true,
@@ -221,7 +222,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("background tab input", () => {
 
 	it("drives an app CDP URL tab in the background", async () => {
 		const port = await findFreeCdpPort();
-		const browser = await puppeteer.launch({
+		const browser = await launchChrome({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
 			args: [

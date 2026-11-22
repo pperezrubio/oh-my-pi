@@ -4,6 +4,7 @@ import { isNavigatedContextError } from "@oh-my-pi/pi-coding-agent/tools/browser
 import { registerSemanticQueryHandlers } from "@oh-my-pi/pi-coding-agent/tools/browser/query-handlers";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
 import type { Browser, Page } from "puppeteer-core";
+import { launchChrome } from "./chrome-launch";
 import { chromiumAvailable } from "./chromium-probe";
 import { rejectionOf } from "../helpers/rejection";
 
@@ -15,7 +16,7 @@ beforeAll(async () => {
 	if (!available) return;
 	const puppeteer = await loadPuppeteer();
 	registerSemanticQueryHandlers(puppeteer);
-	browser = await puppeteer.launch({ executablePath: await ensureChromiumExecutable(), headless: true });
+	browser = await launchChrome({ executablePath: await ensureChromiumExecutable(), headless: true });
 });
 
 afterAll(async () => {
