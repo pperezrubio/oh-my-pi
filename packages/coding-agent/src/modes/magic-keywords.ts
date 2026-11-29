@@ -146,7 +146,11 @@ const EXTENSION_MAGIC_KEYWORDS: MagicKeyword[] = [];
 
 /** `word`'s `ext-<slug>` id, numbered when an earlier keyword took that id. */
 function extensionKeywordId(word: string): string {
-	const slug = word.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "keyword";
+	const slug =
+		word
+			.toLowerCase()
+			.replace(/[^\p{L}\p{N}]+/gu, "-")
+			.replace(/^-+|-+$/g, "") || "keyword";
 	let id = `ext-${slug}`;
 	for (let n = 2; allMagicKeywords().some(keyword => keyword.id === id); n++) id = `ext-${slug}-${n}`;
 	return id;
