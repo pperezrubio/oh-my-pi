@@ -9,11 +9,16 @@ import workflowNotice from "../prompts/system/workflow-notice.md" with { type: "
  * Magic keywords: standalone lowercase prose words in a user prompt that
  * append a hidden, user-attributed notice for that turn and glow in the TUI.
  *
- * This table is the single source of truth. Every downstream surface derives
- * from it: the `magicKeywords.<id>` settings (`modes/settings.ts`), the notice
- * injection and `<id>-notice` message types (agent-session, queued-messages),
- * and the composer/bubble gradients (`src/ui/composer/magic-keywords.ts`). Adding a
- * keyword means one row here plus its notice template under `prompts/system/`.
+ * This table is the source of truth for the built-in keywords. Every downstream
+ * surface derives from it: the `magicKeywords.<id>` settings (`modes/settings.ts`),
+ * the notice injection and `<id>-notice` message types (agent-session,
+ * queued-messages), and the composer/bubble gradients
+ * (`src/ui/composer/magic-keywords.ts`). Adding a keyword means one row here plus
+ * its notice template under `prompts/system/`.
+ *
+ * Extensions may add glow-only keywords at runtime with `addMagicKeywords`: they
+ * paint like built-ins and shield their spelling, but carry no notice and no
+ * settings row.
  */
 
 /** Session facts a keyword notice may render against. */
@@ -135,3 +140,46 @@ export const MAGIC_KEYWORDS = [
 
 /** Settings key suffix of a registered keyword. */
 export type MagicKeywordId = (typeof MAGIC_KEYWORDS)[number]["id"];
+
+/** Keywords extensions added at runtime; they glow and shield spelling but carry no notice. */
+const EXTENSION_MAGIC_KEYWORDS: MagicKeyword[] = [];
+
+/** `word`'s `ext-<slug>` id, numbered when an earlier keyword took that id. */
+function extensionKeywordId(word: string): string {
+	const slug = word.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "keyword";
+	let id = `ext-${slug}`;
+	for (let n = 2; allMagicKeywords().some(keyword => keyword.id === id); n++) id = `ext-${slug}-${n}`;
+	return id;
+}
+
+/**
+ * Register glow-only keywords at runtime (the additive hook extensions use; built-ins stay in
+ * `MAGIC_KEYWORDS`). A word already registered is skipped. Added keywords paint in the composer
+ * and user bubble and are shielded from spelling autocorrect, but inject no notice and have no
+ * `magicKeywords.<id>` settings row.
+ */
+export function addMagicKeywords(
+	words: readonly { word: string; hue: readonly [number, number]; lightness?: readonly [number, number] }[],
+): void {
+	for (const { word, hue, lightness } of words) {
+		if (!word || allMagicKeywords().some(keyword => keyword.word === word)) continue;
+		EXTENSION_MAGIC_KEYWORDS.push({
+			id: extensionKeywordId(word),
+			word,
+			hue,
+			...(lightness ? { lightness } : {}),
+			label: "",
+			description: "",
+			requires: [],
+			notice: () => "",
+		});
+	}
+}
+
+/** Every keyword that can glow: the built-in table plus the runtime extension additions. */
+export function allMagicKeywords(): readonly MagicKeyword[] {
+	return [...MAGIC_KEYWORDS, ...EXTENSION_MAGIC_KEYWORDS];
+}
+
+/** Hidden custom-message type carrying a keyword's notice. */
+export type MagicKeywordNoticeType = `${MagicKeywordId}-notice`;

@@ -1,4 +1,4 @@
-import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
+import { allMagicKeywords } from "../modes/magic-keywords";
 import { keywordInProse, maskNonProse } from "../modes/view-model/prompt/markdown-prose";
 
 /** Characters that bind a magic keyword into an identifier or path segment. */
@@ -46,7 +46,7 @@ const globalMatchers = new Map<string, RegExp>();
 
 /** Whether `word` is exactly a magic keyword (spelling autocorrect and typo marks leave those alone). */
 export function isMagicKeyword(word: string): boolean {
-	return MAGIC_KEYWORDS.some(keyword => keyword.word === word);
+	return allMagicKeywords().some(keyword => keyword.word === word);
 }
 
 /**
@@ -67,8 +67,14 @@ export function magicKeywordRanges(
 			pattern = magicKeywordRegex(word, "g");
 			globalMatchers.set(word, pattern);
 		}
-		for (const match of masked.matchAll(pattern))
-			ranges.push({ from: match.index, to: match.index + match[0].length, word });
+		for (const match of masked.matchAll(pattern)) {
+			const from = match.index;
+			const to = from + match[0].length;
+			// Words can nest (`ulw` inside `mass ulw`): the caller's order decides, so an extension
+			// registers its phrases before their bare word and the phrase keeps one continuous sweep.
+			if (ranges.some(range => from < range.to && range.from < to)) continue;
+			ranges.push({ from, to, word });
+		}
 	}
 	return ranges.sort((a, b) => a.from - b.from);
 }

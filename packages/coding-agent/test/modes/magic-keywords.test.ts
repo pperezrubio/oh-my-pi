@@ -1,14 +1,42 @@
 import { describe, expect, it } from "bun:test";
 import {
+	addMagicKeywords,
+	allMagicKeywords,
 	MAGIC_KEYWORDS,
 	renderOrchestrateNotice,
 	renderWorkflowNotice,
 } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
+import { magicKeywordRanges } from "@oh-my-pi/pi-coding-agent/session/magic-keywords";
 
 describe("magic keyword registry", () => {
 	it("keeps ids and words unique so notice types and settings keys cannot collide", () => {
 		expect(new Set(MAGIC_KEYWORDS.map(keyword => keyword.id)).size).toBe(MAGIC_KEYWORDS.length);
 		expect(new Set(MAGIC_KEYWORDS.map(keyword => keyword.word)).size).toBe(MAGIC_KEYWORDS.length);
+	});
+});
+
+describe("extension magic keywords", () => {
+	it("paints a runtime-registered word through the ranges the composer reads", () => {
+		// The failure mode this names: an extension appends a word (the ultrawork glow did exactly
+		// this), and the composer/bubble highlighter never sees it because it read the built-in table.
+		addMagicKeywords([
+			{ word: "mass ulw", hue: [180, 270] },
+			{ word: "ulw", hue: [180, 270] },
+		]);
+		expect(allMagicKeywords().map(keyword => keyword.word)).toContain("mass ulw");
+		const ranges = magicKeywordRanges("run mass ulw, then ulw", ["mass ulw", "ulw"]);
+		expect(ranges.map(range => range.word)).toEqual(["mass ulw", "ulw"]);
+	});
+
+	it("leaves the built-in table and its ids untouched", () => {
+		expect(allMagicKeywords().slice(0, MAGIC_KEYWORDS.length)).toEqual([...MAGIC_KEYWORDS]);
+		expect(new Set(allMagicKeywords().map(keyword => keyword.id)).size).toBe(allMagicKeywords().length);
+	});
+
+	it("ignores a word a built-in already owns", () => {
+		const before = allMagicKeywords().length;
+		addMagicKeywords([{ word: MAGIC_KEYWORDS[0]!.word, hue: [0, 360] }]);
+		expect(allMagicKeywords().length).toBe(before);
 	});
 });
 

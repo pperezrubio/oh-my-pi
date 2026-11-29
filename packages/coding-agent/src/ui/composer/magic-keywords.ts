@@ -6,7 +6,8 @@
  * word in the accent with its shimmer effect.
  */
 import type { Settings } from "../../config/settings";
-import { MAGIC_KEYWORDS } from "../../modes/magic-keywords";
+import type { Setting } from "../../config/registry";
+import { allMagicKeywords } from "../../modes/magic-keywords";
 import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "../../modes/settings";
 import { magicKeywordRanges } from "../../session/magic-keywords";
 import type { ComposerDecoration, ComposerDecorator } from "./composer";
@@ -75,7 +76,9 @@ export function magicKeywordDecorator(
 /** The keywords `settings` turns on (`magicKeywords.enabled` and each `magicKeywords.<id>`). */
 export function enabledMagicKeywords(settings: Settings): readonly GlowingKeyword[] {
 	if (!cfgMagicKeywordsEnabled.get(settings)) return [];
-	return MAGIC_KEYWORDS.filter(keyword => cfgMagicKeyword[keyword.id].get(settings));
+	// Extension keywords have no `magicKeywords.<id>` row, so a missing toggle counts as enabled.
+	const toggles = cfgMagicKeyword as Partial<Record<string, Setting<boolean>>>;
+	return allMagicKeywords().filter(keyword => toggles[keyword.id]?.get(settings) ?? true);
 }
 
 /** A keyword letter of a text and its gradient color. */

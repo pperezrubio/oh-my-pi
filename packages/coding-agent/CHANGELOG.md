@@ -467,6 +467,7 @@
 - Codex auto-reset no longer uses another Team member's reset ([#20619](https://github.com/can1357/oh-my-pi/issues/20619)).
 ### Added
 
+- Extensions can add glow-only magic keywords at runtime with `addMagicKeywords` from `@oh-my-pi/pi-coding-agent/modes/magic-keywords`; added words paint in the composer and user bubble and are shielded from spelling autocorrect, and carry no notice or settings row
 - Added the `composer.terminalForeground` setting, which keeps typed text on the terminal default foreground when the theme `text` token is empty, for sessions shown on terminals with different backgrounds ([#18493](https://github.com/can1357/oh-my-pi/pull/18493) by [@pperezrubio](https://github.com/pperezrubio))
 
 ### Fixed
