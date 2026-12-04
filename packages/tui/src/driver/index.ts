@@ -4,19 +4,23 @@
  * (`output/`) and the inline image store (`images/`).
  *
  * Every byte goes through one sink in order: the input half's mode toggles
- * and probes, frames, and raw protocol writes.
+ * and probes, frames, and raw protocol writes. On the process's own POSIX
+ * terminal that sink writes a private descriptor of it, and fds 1 and 2 go to
+ * the log while the driver runs (see `terminal-output-guard`).
  */
+import * as tty from "node:tty";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
-import { restoreTerminalStderr, suppressTerminalStderr } from "@oh-my-pi/pi-utils/stderr-guard";
+import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import { setJamoWidth } from "../text/width";
 import { resolveJamoWidth } from "./caps/identity";
-import type { FramePlan, InputEvent, TerminalCapabilities, TerminalDriver } from "./contract";
+import { isWsl } from "./caps/env";
+import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
 import { kittyPlaceholdersSupported, TerminalImages } from "./images";
 import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
+import { isHerdrDesktopTerminal } from "./mux/detect";
 import {
 	FrameWriter,
-	type Invalidation,
 	type OutputSink,
 	type ResizeScrollback,
 	StallWatchdog,
@@ -33,16 +37,18 @@ const HANGUP_GRACE_MS = 1000;
 
 /** Configuration of {@link createTerminalDriver}. */
 export interface TerminalDriverOptions extends ProcessInputOptions {
-	/** Where bytes go (a {@link StreamSink} also reports its backlog). Default: `process.stdout`. */
+	/** Where bytes go (a {@link StreamSink} also reports its backlog). Default: the process's terminal (stdout). */
 	readonly sink?: OutputSink | StreamSink;
 	/** Retained history after a settled resize. Default: `PI_TUI_RESIZE_SCROLLBACK`, else `preserve`. */
 	readonly resizeScrollback?: ResizeScrollback;
-	/** Repaint in place after resizes. Default: `PI_TUI_RESIZE_IN_PLACE`, else Warp outside multiplexers/ConPTY. */
+	/** Repaint in place after resizes. Default: `PI_TUI_RESIZE_IN_PLACE`, else Warp outside multiplexers/ConPTY, Herdr (see #8433: an alt-screen switch toggles Herdr's scrollbar gutter and width, looping the resize), or a Herdr desktop (herdr-core) terminal outside multiplexers and native Windows ConPTY (see #21099: the core keeps the history, and an ED3 replay erases it). */
 	readonly inPlaceResize?: boolean;
 	/** Quiet window ending a resize burst, in ms. */
 	readonly resizeSettleMs?: number;
 	/** Images drawn at once (see `TerminalImages`). */
 	readonly imageBudget?: number;
+	/** A fullscreen row session will not use the shell's cursor until it first writes inline. */
+	readonly deferShellLine?: () => boolean;
 	/** The input half (tests). Default: {@link createProcessInput}. */
 	readonly input?: (port: TerminalPort) => TerminalInput;
 }
@@ -52,13 +58,9 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	readonly identity: TerminalIdentity;
 	/** Inline images: painters ask it for rows, frames carry its sequences. */
 	readonly images: TerminalImages;
-	/**
-	 * The display needs the history ledger again (display reset, settled
-	 * resize under `rebuild`/`append`): the next frame should carry a
-	 * `replay` batch with the complete ledger at the current width under a fresh id.
-	 */
-	onReplay(listener: () => void): () => void;
-	setMouse(tracking: MouseTracking): void;
+	/** Change the retained-history policy for resizes that settle from now on (`tui.resizeScrollback` edits). */
+	setResizeScrollback(mode: ResizeScrollback): void;
+	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;
 	refreshAppearance(): void;
 	/** `sequence` wrapped so it reaches the outer terminal through a multiplexer. */
 	passthrough(sequence: string): string;
@@ -91,11 +93,17 @@ const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
 };
 
 /** Backlog above which frames wait for the terminal to drain (a frame is never queued behind more than this). */
-const BACKLOG_DEFER_BYTES = 256 * 1024;
+const BACKLOG_DEFER_BYTES = 64 * 1024;
 /** How often a running stall episode re-samples the backlog. */
 const STALL_POLL_MS = 250;
 /** Ghostty drops graphics commands sent right after it starts. */
 const GHOSTTY_IMAGE_DELAY_MS = 100;
+
+/**
+ * A tty stream over the terminal's private descriptor. Node's (and Bun's) `_refreshSize` re-reads the
+ * window size and emits `resize` on a change; the runtime calls it on SIGWINCH for `process.stdout` only.
+ */
+type TerminalOutput = tty.WriteStream & { _refreshSize(): void };
 
 function envFlag(value: string | undefined): boolean | undefined {
 	if (value === "1" || value === "true") return true;
@@ -109,7 +117,7 @@ export function createTerminalDriver(
 	stopRenderer?: () => void,
 ): ProcessTerminalDriver {
 	const env = options.env ?? Bun.env;
-	// The process's own terminal (not an injected one): stderr is kept off its viewport while we run,
+	// The process's own terminal (not an injected one): foreign output is kept off its viewport while we run,
 	// and losing it ends the process. Without a TTY on both ends (tests, pipes) there is no terminal to
 	// lose, so a closed stdin must never take the process down.
 	const ownsProcessTerminal =
@@ -118,15 +126,25 @@ export function createTerminalDriver(
 		!options.stdout &&
 		process.stdin.isTTY === true &&
 		process.stdout.isTTY === true;
+	// Our own descriptor of that terminal: fd 1 goes to the log while we run, so frames, geometry and
+	// resizes come from here. Without one (Windows, a descriptor that cannot be reopened) fd 1 stays ours.
+	const outputFd = ownsProcessTerminal ? terminalOutputFd() : null;
+	const terminalOutput = outputFd === null ? undefined : (new tty.WriteStream(outputFd) as TerminalOutput);
+	const output = terminalOutput ?? process.stdout;
+	const refreshSize = (): void => terminalOutput?._refreshSize();
 	// The sink is built before the input half (which writes through it), so its closures reach the half lazily.
 	const half: { input?: TerminalInput } = {};
+	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
 	const stream: StreamSink | undefined = options.sink
 		? "pending" in options.sink
 			? (options.sink as StreamSink)
 			: undefined
-		: streamSink(process.stdout, {
+		: streamSink(output, {
 				conpty: () => half.input?.identity.conpty ?? false,
 				logPath: env.PI_TUI_WRITE_LOG || undefined,
+				onError: error => {
+					if (running) onStdoutError(error);
+				},
 			});
 	const base: OutputSink = options.sink ?? stream!;
 	// Hosts reset bracketed paste (iTerm2's state toggle, tmux panes): re-assert it with output.
@@ -135,10 +153,12 @@ export function createTerminalDriver(
 		flush: () => base.flush(),
 	};
 	const port: TerminalPort = { write: data => sink.write(data) };
-	const terminal = options.input?.(port) ?? createProcessInput(port, options);
+	const terminal =
+		options.input?.(port) ??
+		createProcessInput(port, terminalOutput ? { ...options, stdout: terminalOutput } : options);
 	half.input = terminal;
 	const capabilities: Signal<TerminalCapabilities> = signal(terminal.capabilities);
-	const replayListeners = new Set<() => void>();
+	const replayListeners = new Set<ReplayListener>();
 	const inputListeners = new Set<(event: InputEvent) => void>();
 	// DOM dispatch semantics: a listener subscribed while an event is delivered waits for the next
 	// one, and one unsubscribed before its turn is skipped. A key that opens a page (Esc Esc's
@@ -149,7 +169,7 @@ export function createTerminalDriver(
 	terminal.onInput(deliver);
 	const resizeListeners = new Set<(columns: number, rows: number) => void>();
 
-	const resizeScrollback =
+	let resizeScrollback =
 		options.resizeScrollback ?? SCROLLBACK_MODES[env.PI_TUI_RESIZE_SCROLLBACK ?? ""] ?? "preserve";
 	const forcedInPlace = options.inPlaceResize ?? envFlag(env.PI_TUI_RESIZE_IN_PLACE);
 	const multiplexed = (): boolean => terminal.identity.multiplexer !== null;
@@ -157,11 +177,13 @@ export function createTerminalDriver(
 
 	const kittyReady = signal(true);
 	let cancelKittyHold: (() => void) | undefined;
+	const screenRows = signal(terminal.rows);
 	const images = new TerminalImages({
 		capabilities,
 		placeholders: () => kittyPlaceholdersSupported(terminal.identity.id, env),
 		budget: options.imageBudget,
 		kittyReady,
+		screenRows,
 	});
 	const tmux = (): boolean => terminal.identity.multiplexer === "tmux";
 	const disconnectListeners = new Set<(reason: string) => void>();
@@ -246,7 +268,20 @@ export function createTerminalDriver(
 		// Inside a multiplexer the mux, not conhost, owns the grid and answers the cursor report.
 		hostOwnsGrid: () => terminal.identity.conpty && !multiplexed(),
 		warp,
-		inPlaceResize: () => forcedInPlace ?? (warp() && !multiplexed() && !terminal.identity.conpty),
+		// Herdr: an alt-screen switch toggles its scrollbar gutter (#8433), changing pane width by one
+		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.
+		// Herdr desktop (herdr-core) keeps each terminal's history server-side; ED3 plus a replay
+		// would erase it, leaving only the screen (#21099). Excluded: a grid-owning mux inside it
+		// (Orca, an outer app, is none, as in TerminalInput's pty-size check) and native Windows
+		// ConPTY, whose conhost re-emits the viewport as for Warp. In WSL the core's own Linux pty,
+		// not conhost, sits in between.
+		inPlaceResize: () =>
+			forcedInPlace ??
+			((warp() && !multiplexed() && !terminal.identity.conpty) ||
+				terminal.identity.multiplexer === "herdr" ||
+				(isHerdrDesktopTerminal(env) &&
+					(terminal.identity.multiplexer === null || terminal.identity.multiplexer === "orca") &&
+					!(terminal.identity.conpty && !isWsl(env, process.platform)))),
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
 			resizeScrollback === "rebuild" &&
@@ -256,31 +291,38 @@ export function createTerminalDriver(
 		growsBeforeResize: tmux,
 		resizeScrollback,
 		settleMs: options.resizeSettleMs,
-		queryCursor: () => terminal.queryCursor(),
+		queryCursor: () => {
+			if (stream && stream.pending() > 0) {
+				const epoch = sessionEpoch;
+				return stream.flush().then(() => (running && epoch === sessionEpoch ? terminal.queryCursor() : null));
+			}
+			return terminal.queryCursor();
+		},
 		keyboardScreenModes: () => terminal.keyboardScreenModes(),
 		images,
 		canReplay: () => replayListeners.size > 0,
-		onInvalidate: (request: Invalidation) => {
-			if (request === "replay") for (const listener of replayListeners) listener();
+		onInvalidate: (request, cause) => {
+			if (request === "replay") for (const listener of replayListeners) listener(cause);
 			emitResize();
 		},
 	});
 
 	terminal.onResize((columns, rows) => {
+		screenRows.set(rows);
 		writer.resize(columns, rows);
 		for (const listener of resizeListeners) listener(columns, rows);
 	});
 	terminal.onCapabilities(next => capabilities.set(next));
 	terminal.onDisconnect(reason => disconnected(reason));
-	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
 
 	let running = false;
+	let handingBack = false;
+	let sessionEpoch = 0;
 	let stopping: Promise<void> | undefined;
-	const stopWriter = (): void => {
+	const stopWriter = (emergency = false): void => {
 		cancelKittyHold?.();
-		kittyReady.set(true);
 		stopStallPoll();
-		writer.stop();
+		writer.stop(emergency);
 	};
 	const release = (): void => {
 		try {
@@ -288,28 +330,49 @@ export function createTerminalDriver(
 		} finally {
 			releaseTerminal(driver);
 			if (ownsProcessTerminal) {
-				process.stdout.off("error", onStdoutError);
-				restoreTerminalStderr();
+				output.off("error", onStdoutError);
+				process.off("SIGWINCH", refreshSize);
+				releaseTerminalOutput();
 			}
 		}
 	};
-	const handBack = async (): Promise<void> => {
+	const handBack = async (emergency: boolean): Promise<void> => {
+		handingBack = true;
 		try {
-			stopWriter();
+			stopWriter(emergency);
 		} finally {
 			try {
-				if (terminal.drainInput) await terminal.drainInput(() => sink.flush());
+				if (terminal.drainInput) {
+					try {
+						await terminal.drainInput(() => sink.flush());
+						await sink.flush();
+					} finally {
+						release();
+					}
+				} else {
+					try {
+						release();
+					} finally {
+						await sink.flush();
+					}
+				}
 			} finally {
-				release();
+				handingBack = false;
 			}
-			if (!terminal.drainInput) await sink.flush();
 		}
+	};
+	const stop = (emergency: boolean): Promise<void> => {
+		if (stopping) return stopping;
+		if (!running) return Promise.resolve();
+		running = false;
+		stopping = handBack(emergency);
+		return stopping;
 	};
 	const restoreOwner = async (): Promise<void> => {
 		try {
 			stopRenderer?.();
 		} finally {
-			await driver.stop();
+			await stop(true);
 		}
 	};
 
@@ -333,38 +396,59 @@ export function createTerminalDriver(
 			running = true;
 			claimTerminal(driver, restoreOwner);
 			dead = false;
-			// Keep native fd-2 writes off the viewport while we own the terminal; a failing stdout means it is gone.
+			sessionEpoch++;
+			stream?.asyncWrites?.();
+			// Keep foreign fd-1/fd-2 writes off the viewport while we own the terminal; a failing output means
+			// it is gone. The private stream re-reads its size before the input half (whose SIGWINCH listener
+			// registers in `terminal.start()`) reads it, and catches up on a resize made while stopped.
 			if (ownsProcessTerminal) {
-				suppressTerminalStderr();
-				process.stdout.on("error", onStdoutError);
+				guardTerminalOutput({ stdout: terminalOutput !== undefined });
+				output.on("error", onStdoutError);
+				if (terminalOutput) {
+					refreshSize();
+					process.on("SIGWINCH", refreshSize);
+				}
 			}
 			await terminal.start();
 			if (!running) return;
 			setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
+			let kittyHold: Promise<void> | undefined;
 			if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				kittyHold = promise;
+				const finish = (): void => {
+					clearTimeout(timer);
+					cancelKittyHold = undefined;
+					kittyReady.set(true);
+					resolve();
+				};
+				const timer = setTimeout(finish, GHOSTTY_IMAGE_DELAY_MS);
+				cancelKittyHold = finish;
 				kittyReady.set(false);
-				const timer = setTimeout(() => kittyReady.set(true), GHOSTTY_IMAGE_DELAY_MS);
-				cancelKittyHold = () => clearTimeout(timer);
 			}
+			screenRows.set(terminal.rows);
 			writer.resize(terminal.columns, terminal.rows);
 			const cursor = await terminal.queryCursor();
-			if (running) writer.start(cursor);
+			// Start the hold alongside the cursor probe, but don't let the first frame commit pending rows.
+			if (kittyHold) await kittyHold;
+			if (running) {
+				const defer = !terminal.tspExpected && !terminal.capabilities.tsp && options.deferShellLine?.();
+				writer.start(cursor, defer);
+			}
 		},
-		stop() {
-			if (stopping) return stopping;
-			if (!running) return Promise.resolve();
-			running = false;
-			stopping = handBack();
-			return stopping;
-		},
+		stop: () => stop(false),
 		restoreNow() {
-			if (!running && !stopping) return;
+			if (!running && !handingBack) return;
+			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
+			// again: it goes out. A running session drops its stale frames and tears down afresh.
+			const queued = handingBack ? "flush" : "drop";
 			try {
 				stopRenderer?.();
 			} finally {
 				running = false;
 				try {
-					stopWriter();
+					stream?.syncWrites?.(queued);
+					stopWriter(true);
 				} finally {
 					release();
 				}
@@ -379,7 +463,10 @@ export function createTerminalDriver(
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
-			if (running) writer.writeRaw(data);
+			if (!running) return;
+			writer.writeRaw(data);
+			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
+			if (stream) sampleStall(stream.pending());
 		},
 		onInput(listener) {
 			inputListeners.add(listener);
@@ -394,6 +481,10 @@ export function createTerminalDriver(
 		onReplay(listener) {
 			replayListeners.add(listener);
 			return () => replayListeners.delete(listener);
+		},
+		setResizeScrollback(mode) {
+			resizeScrollback = mode;
+			writer.setResizeScrollback(mode);
 		},
 		resetDisplay() {
 			images.reset();
@@ -410,7 +501,7 @@ export function createTerminalDriver(
 			return terminal.tspExpected;
 		},
 		onHelloSettled: listener => terminal.onHelloSettled(listener),
-		setMouse: tracking => terminal.setMouse(tracking),
+		setMouse: (tracking, reportFocus) => terminal.setMouse(tracking, reportFocus),
 		refreshAppearance: () => terminal.refreshAppearance(),
 		passthrough: sequence => terminal.passthrough(sequence),
 		notify(message) {

@@ -6,6 +6,7 @@
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
+	hasSeccompTracking,
 	type HeldProcess,
 	type MinimizerOptions,
 	type PipeStreams,
@@ -13,15 +14,18 @@ import {
 	RunTrace,
 	Shell,
 	type ShellCommands,
+	type ShellDeadline,
 	type ShellFilesystem,
 	type ShellRunResult,
 	type ShellSpeech,
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
+import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "../tools/streaming-output";
@@ -38,6 +42,9 @@ import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
+import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
+import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
+import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
@@ -50,12 +57,16 @@ import {
  * Environment naming the agent session a command runs for: `PI_SESSION_ID` and
  * `PI_SESSION_FILE` (its transcript's absolute path). Every command omp runs
  * for a session carries it (bash tool calls and their services, eval `sh()`,
- * `!` commands, loop conditions, autoresearch runs), so programs such as
+ * `!` commands, loop conditions, autoresearch runs, Git hooks run by the eval
+ * `commit` helper), so programs such as
  * `ovnfs new` can tie what they create to the session. Both keys are always
  * set: an empty value replaces a stale one inherited from a parent omp
  * process, since an env overlay cannot unset.
  */
-export function sessionShellEnv(session: { id?: string | null; file?: string | null }): Record<string, string> {
+export function sessionShellEnv(session: { id?: string | null; file?: string | null }): {
+	PI_SESSION_ID: string;
+	PI_SESSION_FILE: string;
+} {
 	return { PI_SESSION_ID: session.id ?? "", PI_SESSION_FILE: session.file ?? "" };
 }
 
@@ -63,6 +74,12 @@ export interface BashExecutorOptions {
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
+	/**
+	 * The run's deadline, built from `timeout` by the caller so it can pause it while the run waits
+	 * on the user ({@link ShellDeadline.pause}); the embedded shell then counts only the rest. Only
+	 * with a positive `timeout`.
+	 */
+	deadline?: ShellDeadline;
 	onChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
@@ -131,6 +148,8 @@ export interface BashExecutorOptions {
 	minimize?: boolean;
 	/** Claims the spill file for output that overflows the inline view. */
 	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output before previews or spill files expose it. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -163,6 +182,8 @@ export interface BashResult extends OutputSummary {
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
@@ -172,6 +193,11 @@ export interface BashResult extends OutputSummary {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/**
+	 * The shell stopped delivering output before the command's output ended (the output
+	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
+	 */
+	outputIncomplete?: boolean;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
 	images?: ImageContent[];
 	/**
@@ -204,6 +230,8 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** Cadence of the `onTrace` poll while an embedded run is in flight. */
 const TRACE_POLL_MS = 80;
+/** Distinguishes embedded shell runs that share an enclosing tool call ID. */
+let touchStepSeq = 0;
 
 /**
  * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
@@ -273,7 +301,7 @@ export interface DirenvPreflightOptions {
  * variables the `.envrc` removes (skipping any the caller re-supplied).
  *
  * Returns the possibly-prefixed command plus the merged env, or the inputs
- * unchanged (`env` = `callerEnv`) when direnv is off, absent, or has no `.envrc`.
+ * unchanged (`env` = `callerEnv`) when direnv is off or no trusted environment loaded.
  * Pure transform: does NOT layer non-interactive env defaults — that stays the
  * caller's job (so interactive PTY/ACP paths keep their own env shape).
  */
@@ -289,7 +317,7 @@ export async function applyDirenvPreflight(
 	// backend routes through here, so the clamp lives in one place.
 	const loadTimeoutMs =
 		opts.callerTimeoutMs !== undefined && opts.callerTimeoutMs > 0
-			? Math.min(opts.timeoutMs ?? opts.callerTimeoutMs, opts.callerTimeoutMs)
+			? Math.min(opts.timeoutMs ?? cfgBashDirenvLoadTimeoutMs.default, opts.callerTimeoutMs)
 			: opts.timeoutMs;
 	const direnvDiff =
 		opts.direnvSetting === "off" ? null : await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
@@ -303,7 +331,7 @@ export async function applyDirenvPreflight(
 	// real `unset` for those — unless the caller re-supplied the same var
 	// explicitly, in which case the caller wins.
 	const direnvUnsets = direnvDiff.unset.filter(
-		name => !(opts.callerEnv && name in opts.callerEnv) && SAFE_ENV_NAME.test(name),
+		name => !(opts.callerEnv && Object.hasOwn(opts.callerEnv, name)) && SAFE_ENV_NAME.test(name),
 	);
 	const unsetPrefix = direnvUnsets.length > 0 ? `unset -v ${direnvUnsets.join(" ")}; ` : "";
 	return { command: `${unsetPrefix}${withPrefix(command)}`, env: mergedEnv };
@@ -530,12 +558,6 @@ export function heldShellProcesses(agentSessionKey: string | undefined): HeldPro
 	return held;
 }
 
-function resolveShellCwd(cwd: string | undefined): string | undefined {
-	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
-	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
-	return cwd;
-}
-
 /** Translate `ShellMinimizerSettings` into native `MinimizerOptions`, or `undefined` when disabled. */
 export function buildMinimizerOptions(group: ShellMinimizerSettings): MinimizerOptions | undefined {
 	if (!group.enabled) return undefined;
@@ -709,6 +731,11 @@ async function executeUserShellPty(run: {
 }): Promise<BashResult> {
 	const session = new PtySession();
 	const newlines = new StreamNewlineNormalizer();
+	// Nothing plays terminal behind this PTY, so a probing program (gh, termenv)
+	// waits out its reply timeout (#10214). Answer its queries from the output.
+	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
+	// so that one query stays unanswered on Windows.
+	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
 	const result = await session.startArgv(
 		{
 			application: run.shell,
@@ -722,6 +749,14 @@ async function executeUserShellPty(run: {
 		},
 		(err, chunk) => {
 			if (err || !chunk) return;
+			const reply = responder.feed(chunk);
+			if (reply) {
+				try {
+					session.write(reply);
+				} catch {
+					// The command exited between its output and the reply.
+				}
+			}
 			run.pty.onChunk(chunk);
 			// Preserve raw bytes for the terminal display, but extract graphics
 			// before the transcript sink sanitizes or truncates the clean text.
@@ -744,18 +779,14 @@ async function executeUserShellPty(run: {
 			exitCode: undefined,
 			cancelled: true,
 			timedOut: true,
-			...(await run.dump(
-				run.timeoutMs !== undefined
-					? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
-					: "Command timed out",
-			)),
+			...(await run.dump(formatTimeoutNotice(run.timeoutMs))),
 		};
 	}
 	if (result.cancelled) {
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await run.dump("Command cancelled")),
+			...(await run.dump("cancelled")),
 		};
 	}
 	return {
@@ -786,7 +817,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		!isPersistentShellCdCommand(command);
 	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
-	const commandCwd = resolveShellCwd(options?.cwd);
+	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
+	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
+	const commandCwd = options?.cwd;
 	const virtualCwd = commandCwd !== undefined && URL_CWD_RE.test(commandCwd);
 	if (virtualCwd && (usePty || !options?.filesystem)) {
 		throw new Error(`Working directory ${commandCwd} needs the embedded shell with an injected filesystem`);
@@ -831,6 +864,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
+		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -868,7 +902,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await dump("Command cancelled")),
+			...(await dump("cancelled")),
 		};
 	}
 
@@ -898,6 +932,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const sessionEnv = options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
 		: shellEnv;
+	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
+	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
+	const touchTracked = Boolean(options?.filesystem?.onFileChange);
+	const seccompTracking = touchTracked && hasSeccompTracking();
+	const preloadHooks = touchTracked && !seccompTracking;
 	const shellOptions = {
 		sessionEnv,
 		snapshotPath: snapshotPath ?? undefined,
@@ -969,7 +1008,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const fallbackTimeoutMs = nativeOwnsTimeout
 			? deadlineTimeoutMs + NATIVE_TIMEOUT_FALLBACK_GRACE_MS
 			: deadlineTimeoutMs;
-		const fallbackAt = performance.now() + fallbackTimeoutMs;
+		let fallbackAt = performance.now() + fallbackTimeoutMs;
 		const onDeadline = (): void => {
 			// A timer can fire early by the clock the deadline and wall time use: after the
 			// host slept, timers count the sleep while the native deadline does not. Wait out
@@ -978,6 +1017,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			const remainingMs = fallbackAt - performance.now();
 			if (remainingMs > 0) {
 				timeoutTimer = setTimeout(onDeadline, remainingMs);
+				return;
+			}
+			// A paused deadline is still running for the native shell: re-check after the grace while
+			// it is paused, and once it runs again, at its own end plus the grace.
+			const deadlineLeftMs = options?.deadline ? options.deadline.remainingMs() : 0;
+			if (deadlineLeftMs !== 0) {
+				const nextMs = (deadlineLeftMs ?? 0) + NATIVE_TIMEOUT_FALLBACK_GRACE_MS;
+				fallbackAt = performance.now() + nextMs;
+				timeoutTimer = setTimeout(onDeadline, nextMs);
 				return;
 			}
 			// Explicit timeouts are enforced inside omp-natives via `timeoutMs`.
@@ -991,6 +1039,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		timeoutTimer = setTimeout(onDeadline, fallbackTimeoutMs);
 	}
 
+	let touchRoute: DaemonTouchRoute | undefined;
 	let resetSession = false;
 	// Set when the command returns before its native run settled.
 	let unsettled: { run: Promise<ShellRunResult>; cleanup: Promise<void> } | undefined;
@@ -1006,12 +1055,36 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
+		const hooks = preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : undefined;
+		if (touchTracked) {
+			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
+			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
+		}
+		if (userSignal?.aborted || runAbortController.signal.aborted) {
+			return {
+				exitCode: undefined,
+				cancelled: true,
+				...settleTrace(),
+				...(await dump("cancelled")),
+			};
+		}
+		const runEnv = touchRoute
+			? {
+					...commandEnv,
+					...hooks,
+					[TOUCH_SOCK_ENV]: touchRoute.sock,
+					[TOUCH_ID_ENV]: touchRoute.id,
+					[TOUCH_SYNC_ENV]: "0",
+					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
+				}
+			: commandEnv;
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
 				cwd: commandCwd,
-				env: commandEnv,
+				env: runEnv,
 				timeoutMs: nativeTimeoutMs,
+				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
 				filesystem: options?.filesystem,
 				speech: options?.speech,
@@ -1046,16 +1119,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			if (winner.kind === "abort") {
 				trackAbortedShell(options?.sessionKey, runPromise, cleanupPromise);
 			}
-			let notice = "Command cancelled";
+			let notice = "cancelled";
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
-				const seconds = Math.round(deadlineTimeoutMs / 1000);
 				// With an explicit timeout the native shell owns enforcement and
 				// this JS timer is only a backstop. If it still wins, the native
 				// run never returned — any output is stuck in the undrained pipe,
 				// so this is not a confirmed empty run (#10308).
-				notice = nativeOwnsTimeout
-					? `Command timed out after ${seconds} seconds; the shell backend did not respond, so any output above may be incomplete`
-					: `Command timed out after ${seconds} seconds`;
+				notice = formatTimeoutNotice(deadlineTimeoutMs);
+				if (nativeOwnsTimeout) notice += "; shell unresponsive, output may be incomplete";
 			}
 			return {
 				exitCode: undefined,
@@ -1072,9 +1143,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 		// Handle timeout
 		if (winner.result.timedOut) {
-			const annotation = options?.timeout
-				? `Command timed out after ${Math.round(options.timeout / 1000)} seconds`
-				: "Command timed out";
+			const annotation = formatTimeoutNotice(options?.timeout || undefined);
 			return {
 				exitCode: undefined,
 				cancelled: true,
@@ -1092,7 +1161,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				cancelled: true,
 				...settleTrace(),
 				...(await settleFork()),
-				...(await dump("Command cancelled")),
+				...(await dump("cancelled")),
 			};
 		}
 
@@ -1130,17 +1199,21 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 		}
 
-		// Normal completion
+		// Normal completion. A tail the native bridge discarded is surfaced, never passed off as the whole output.
+		// The minimizer's rewrite comes from the native capture, so it is whole even when the stream was not.
+		const outputIncomplete = winner.result.outputIncomplete && !minimizedMeta;
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
 			workingDir: winner.result.workingDir,
 			...(winner.result.movedCwd ? { movedCwd: true } : {}),
 			...(winner.result.errexit ? { errexit: true } : {}),
+			...(winner.result.exited ? { exited: true } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
+			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),
 			...(await settleFork()),
-			...(await dump()),
+			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
 		};
 	} catch (err) {
 		resetSession = true;
@@ -1148,6 +1221,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	} finally {
 		settleTrace();
 		await sink.dispose();
+		touchRoute?.close();
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);
 		}
