@@ -204,9 +204,11 @@ describe("handleRpcCancelSubagent", () => {
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
+			setProjectMoveScope: () => {},
 		} as unknown as AgentSession;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
 			// Session creation registers the spawned agent.
